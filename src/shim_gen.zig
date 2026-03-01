@@ -375,29 +375,28 @@ pub fn generateZigBindings(
     }
 
     // Model struct
-    try w.writeAll(
+    try w.print(
         \\
-        \\pub const Model = struct {
+        \\pub const Model = struct {{
         \\    handle: *anyopaque,
         \\    trace_handle: ?*anyopaque = null,
         \\    tick_count: u64 = 0,
+        \\    trace_file: ?[*:0]const u8 = null,
         \\
-        \\    pub const Options = struct {
+        \\    pub const name = "{s}";
+        \\
+        \\    pub const Options = struct {{
         \\        trace_file: ?[*:0]const u8 = null,
-        \\    };
-        \\
-    );
-
-    try w.print(
-        \\
-        \\    pub fn init(opts: Options) !Model {{
-        \\        const handle = {s}_new() orelse return error.VerilatorInitFailed;
-        \\        var self = Model{{ .handle = handle }};
+        \\    }};
         \\
     , .{module_name});
 
     if (trace_enabled) {
         try w.print(
+            \\
+            \\    pub fn init(opts: Options) !Model {{
+            \\        const handle = {s}_new() orelse return error.VerilatorInitFailed;
+            \\        var self = Model{{ .handle = handle, .trace_file = opts.trace_file }};
             \\        if (opts.trace_file) |filename| {{
             \\            const trace = {s}_trace_new() orelse return error.TraceInitFailed;
             \\            {s}_trace_register(handle, trace);
@@ -405,20 +404,53 @@ pub fn generateZigBindings(
             \\            self.trace_handle = trace;
             \\        }}
             \\
-        , .{ module_name, module_name, module_name });
+        , .{ module_name, module_name, module_name, module_name });
+        // For clocked modules, do an initial eval with clk=0 so Verilator
+        // can detect the first posedge correctly.
+        if (clock_name) |clk| {
+            try w.print(
+                \\        self.set(.{s}, 0);
+                \\        self.eval();
+                \\
+            , .{clk});
+        }
+        try w.writeAll(
+            \\        return self;
+            \\    }
+            \\
+        );
     } else {
-        try w.writeAll("        _ = opts;\n");
+        try w.print(
+            \\
+            \\    pub fn init(opts: Options) !Model {{
+            \\        _ = opts;
+            \\        const handle = {s}_new() orelse return error.VerilatorInitFailed;
+            \\
+        , .{module_name});
+        // For clocked modules, do an initial eval with clk=0 so Verilator
+        // can detect the first posedge correctly.
+        if (clock_name) |clk| {
+            try w.print(
+                \\        const self = Model{{ .handle = handle }};
+                \\        self.set(.{s}, 0);
+                \\        self.eval();
+                \\        return self;
+                \\    }}
+                \\
+            , .{clk});
+        } else {
+            try w.writeAll(
+                \\        return Model{ .handle = handle };
+                \\    }
+                \\
+            );
+        }
     }
-
-    try w.writeAll(
-        \\        return self;
-        \\    }
-        \\
-    );
 
     try w.print(
         \\
         \\    pub fn deinit(self: *Model) void {{
+        \\        self.printReport();
         \\
     , .{});
 
@@ -491,6 +523,12 @@ pub fn generateZigBindings(
         \\
         \\    pub fn timeInc(self: *Model, amount: u64) void {{
         \\        {s}_time_inc(self.handle, amount);
+        \\    }}
+        \\
+        \\    /// Manually increment the tick counter. Useful for modules with manual
+        \\    /// clock control (e.g. multi-clock designs where `tick()` is not generated).
+        \\    pub fn incTick(self: *Model) void {{
+        \\        self.tick_count += 1;
         \\    }}
         \\
     , .{ module_name, module_name, module_name });
@@ -588,7 +626,18 @@ pub fn generateZigBindings(
         );
     }
 
+    // printReport — summary to stderr (visible through Zig test runner)
     try w.writeAll(
+        \\
+        \\    /// Print a simulation summary to stderr. Useful at the end of a test
+        \\    /// to show cycle count and trace file location.
+        \\    pub fn printReport(self: *const Model) void {
+        \\        if (self.trace_file) |tf| {
+        \\            std.debug.print("[{s}] {d} cycles, trace: {s}\n", .{ name, self.tick_count, tf });
+        \\        } else {
+        \\            std.debug.print("[{s}] {d} cycles\n", .{ name, self.tick_count });
+        \\        }
+        \\    }
         \\};
         \\
     );
