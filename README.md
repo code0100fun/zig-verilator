@@ -197,10 +197,28 @@ Requires `.trace = true` in `addModel` options. Use `.trace_format = .fst` for c
 
 ### `.sframe` linker error on Arch/CachyOS (GCC 15+)
 
-Zig 0.15's self-hosted linker doesn't support `.sframe` sections emitted by GCC 15+ crt objects. Workaround: pin the target glibc version to use Zig's bundled crt objects:
+On rolling-release Linux distros with GCC 15+ (Arch, CachyOS, etc.), Zig 0.15's self-hosted linker (`zig ld`) fails with:
+
+```
+error: fatal linker error: unhandled relocation type 41 (R_X86_64_PC64) in .sframe
+```
+
+**Why this happens:** GCC 15 emits `.sframe` sections (a compact stack unwinding format) in the system's `crt1.o` / `crti.o` objects. Zig 0.14 used LLVM's LLD linker which handles these, but Zig 0.15 switched to a self-hosted linker that doesn't support `.sframe` yet.
+
+**Workaround:** Pin the target to a specific glibc version. This makes Zig use its own bundled crt objects (which don't contain `.sframe` sections) instead of the system's:
 
 ```sh
 zig build test -Dtarget=x86_64-linux-gnu.2.38
 ```
 
-This is tracked upstream: [zig#31272](https://codeberg.org/zig/zig/issues/31272).
+**If you're consuming zig-verilator as a dependency**, you need to apply this workaround in your own project too — pass `-Dtarget=x86_64-linux-gnu.2.38` when building, or add it to your task runner:
+
+```toml
+# mise.toml
+[tasks.test]
+run = "zig build test -Dtarget=x86_64-linux-gnu.2.38"
+```
+
+The glibc 2.38 pin doesn't affect portability — binaries will run on any Linux with glibc 2.38+ (Ubuntu 24.04, Fedora 39, Debian 13, etc.). This workaround is only needed on distros where the system crt objects were built with GCC 15+. It is not needed on macOS, musl-based distros, or distros still using GCC 14 or earlier.
+
+Tracked upstream: [zig#31272](https://codeberg.org/zig/zig/issues/31272).
