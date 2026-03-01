@@ -1,0 +1,14 @@
+[tools]
+zig = "0.15.2"
+
+[env]
+BUILD_DIR = "build"
+
+[tasks.test]
+description = "Run all zig-verilator tests"
+# Pin glibc version to avoid .sframe linker errors with GCC 15+ crt objects
+run = "zig build test -Dtarget=x86_64-linux-gnu.2.38"
+
+[tasks.clean]
+description = "Remove build artifacts"
+run = "rm -rf $BUILD_DIR zig-out .zig-cache"

@@ -1,0 +1,11 @@
+.{
+    .fingerprint = 0x94a472094cdd1437,
+    .name = .zig_verilator,
+    .version = "0.1.0",
+    .minimum_zig_version = "0.15.0",
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+    },
+}
