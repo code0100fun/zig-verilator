@@ -1,6 +1,8 @@
 const std = @import("std");
 const shim_gen = @import("shim_gen.zig");
 
+pub const TraceFormat = shim_gen.TraceFormat;
+
 pub const AddModelOptions = struct {
     /// Module name (used for generated function prefixes).
     name: []const u8,
@@ -10,8 +12,10 @@ pub const AddModelOptions = struct {
     target: std.Build.ResolvedTarget,
     /// Optimization level.
     optimize: std.builtin.OptimizeMode = .Debug,
-    /// Enable VCD trace output.
+    /// Enable waveform trace output.
     trace: bool = false,
+    /// Trace file format. VCD is human-readable; FST is compact (requires GTKWave).
+    trace_format: TraceFormat = .vcd,
     /// Extra Verilator flags (e.g. -Wall, -Wno-UNUSEDSIGNAL).
     verilator_flags: []const []const u8 = &.{},
     /// Verilator top module name (defaults to name).
@@ -103,7 +107,7 @@ const VerilatorGenStep = struct {
         } else null;
 
         // 5. Generate C++ shim
-        const shim_content = try shim_gen.generateShim(alloc, self.opts.name, class_name, signals, self.opts.trace);
+        const shim_content = try shim_gen.generateShim(alloc, self.opts.name, class_name, signals, self.opts.trace, self.opts.trace_format);
         const shim_path = b.fmt("{s}/{s}_shim.cpp", .{ gen_dir, self.opts.name });
         try std.fs.cwd().writeFile(.{ .sub_path = shim_path, .data = shim_content });
 
@@ -128,7 +132,10 @@ const VerilatorGenStep = struct {
         try cpp_sources.append(alloc, b.fmt("{s}/verilated.cpp", .{verilator_include}));
         try cpp_sources.append(alloc, b.fmt("{s}/verilated_threads.cpp", .{verilator_include}));
         if (self.opts.trace) {
-            try cpp_sources.append(alloc, b.fmt("{s}/verilated_vcd_c.cpp", .{verilator_include}));
+            try cpp_sources.append(alloc, b.fmt("{s}/{s}", .{ verilator_include, switch (self.opts.trace_format) {
+                .vcd => "verilated_vcd_c.cpp",
+                .fst => "verilated_fst_c.cpp",
+            } }));
         }
 
         // 8. Compile each .cpp → .o
@@ -152,7 +159,10 @@ const VerilatorGenStep = struct {
     fn runVerilator(step: *std.Build.Step, alloc: std.mem.Allocator, obj_dir: []const u8, opts: AddModelOptions) !void {
         var args: std.ArrayList([]const u8) = .empty;
         try args.appendSlice(alloc, &.{ "verilator", "--cc", "-Mdir", obj_dir });
-        if (opts.trace) try args.append(alloc, "--trace");
+        if (opts.trace) try args.append(alloc, switch (opts.trace_format) {
+            .vcd => "--trace",
+            .fst => "--trace-fst",
+        });
         for (opts.verilator_flags) |flag| try args.append(alloc, flag);
         if (opts.top_module) |top| {
             try args.append(alloc, "--top-module");

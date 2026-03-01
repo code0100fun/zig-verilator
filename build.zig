@@ -1,6 +1,7 @@
 const std = @import("std");
 
 pub const AddModelOptions = @import("src/build_step.zig").AddModelOptions;
+pub const TraceFormat = @import("src/build_step.zig").TraceFormat;
 
 /// Add a Verilator model to the build graph.
 ///

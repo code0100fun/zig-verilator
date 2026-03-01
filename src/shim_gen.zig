@@ -1,9 +1,11 @@
 const std = @import("std");
 
-/// Signal direction parsed from VL_IN* / VL_OUT* macros.
+/// Signal direction parsed from VL_IN* / VL_OUT* / VL_INOUT* / VL_SIG* macros.
 pub const Direction = enum {
     input,
     output,
+    inout,
+    internal,
 };
 
 /// C type width parsed from the macro suffix (8, 16, 32, 64, W).
@@ -58,28 +60,39 @@ pub fn parseHeader(allocator: std.mem.Allocator, header_content: []const u8) ![]
     return signals.toOwnedSlice(allocator);
 }
 
-/// Try to parse a single line as a VL_IN*/VL_OUT* signal declaration.
+/// Try to parse a single line as a VL_IN*/VL_OUT*/VL_INOUT*/VL_SIG* signal declaration.
 fn parseSignalLine(allocator: std.mem.Allocator, line: []const u8) !Signal {
     // Match patterns like:
-    //   VL_IN8(&name,7,0);
-    //   VL_OUT16(&name,15,0);
-    //   VL_IN(&name,31,0);
-    //   VL_IN64(&name,63,0);
-    //   VL_INW(&name,127,0,4);
+    //   VL_IN8(&name,7,0);      VL_OUT16(&name,15,0);
+    //   VL_INOUT8(&name,7,0);   VL_SIG16(&name,15,0);
+    //   VL_INW(&name,127,0,4);  VL_SIGW(&name,127,0,4);
 
     const direction: Direction, const c_type: CType, const rest = blk: {
+        // VL_IN* (input ports)
         if (startsWith(line, "VL_IN8(")) break :blk .{ Direction.input, CType.cdata, line["VL_IN8(".len..] };
-        if (startsWith(line, "VL_OUT8(")) break :blk .{ Direction.output, CType.cdata, line["VL_OUT8(".len..] };
         if (startsWith(line, "VL_IN16(")) break :blk .{ Direction.input, CType.sdata, line["VL_IN16(".len..] };
-        if (startsWith(line, "VL_OUT16(")) break :blk .{ Direction.output, CType.sdata, line["VL_OUT16(".len..] };
         if (startsWith(line, "VL_IN64(")) break :blk .{ Direction.input, CType.qdata, line["VL_IN64(".len..] };
-        if (startsWith(line, "VL_OUT64(")) break :blk .{ Direction.output, CType.qdata, line["VL_OUT64(".len..] };
         if (startsWith(line, "VL_INW(")) break :blk .{ Direction.input, CType.wdata, line["VL_INW(".len..] };
+        // VL_OUT* (output ports)
+        if (startsWith(line, "VL_OUT8(")) break :blk .{ Direction.output, CType.cdata, line["VL_OUT8(".len..] };
+        if (startsWith(line, "VL_OUT16(")) break :blk .{ Direction.output, CType.sdata, line["VL_OUT16(".len..] };
+        if (startsWith(line, "VL_OUT64(")) break :blk .{ Direction.output, CType.qdata, line["VL_OUT64(".len..] };
         if (startsWith(line, "VL_OUTW(")) break :blk .{ Direction.output, CType.wdata, line["VL_OUTW(".len..] };
-        // VL_IN / VL_OUT (no width suffix) — 32-bit IData
-        // Must check after VL_IN8/VL_IN16/VL_IN64/VL_INW to avoid false match.
+        // VL_INOUT* (bidirectional ports)
+        if (startsWith(line, "VL_INOUT8(")) break :blk .{ Direction.inout, CType.cdata, line["VL_INOUT8(".len..] };
+        if (startsWith(line, "VL_INOUT16(")) break :blk .{ Direction.inout, CType.sdata, line["VL_INOUT16(".len..] };
+        if (startsWith(line, "VL_INOUT64(")) break :blk .{ Direction.inout, CType.qdata, line["VL_INOUT64(".len..] };
+        if (startsWith(line, "VL_INOUTW(")) break :blk .{ Direction.inout, CType.wdata, line["VL_INOUTW(".len..] };
+        // VL_SIG* (internal signals via /*verilator public*/)
+        if (startsWith(line, "VL_SIG8(")) break :blk .{ Direction.internal, CType.cdata, line["VL_SIG8(".len..] };
+        if (startsWith(line, "VL_SIG16(")) break :blk .{ Direction.internal, CType.sdata, line["VL_SIG16(".len..] };
+        if (startsWith(line, "VL_SIG64(")) break :blk .{ Direction.internal, CType.qdata, line["VL_SIG64(".len..] };
+        if (startsWith(line, "VL_SIGW(")) break :blk .{ Direction.internal, CType.wdata, line["VL_SIGW(".len..] };
+        // No-suffix variants (32-bit IData) — must check after suffixed variants to avoid false match.
         if (startsWith(line, "VL_IN(")) break :blk .{ Direction.input, CType.idata, line["VL_IN(".len..] };
         if (startsWith(line, "VL_OUT(")) break :blk .{ Direction.output, CType.idata, line["VL_OUT(".len..] };
+        if (startsWith(line, "VL_INOUT(")) break :blk .{ Direction.inout, CType.idata, line["VL_INOUT(".len..] };
+        if (startsWith(line, "VL_SIG(")) break :blk .{ Direction.internal, CType.idata, line["VL_SIG(".len..] };
         return error.NotASignalLine;
     };
 
@@ -125,6 +138,8 @@ fn parseSignalLine(allocator: std.mem.Allocator, line: []const u8) !Signal {
     };
 }
 
+pub const TraceFormat = enum { vcd, fst };
+
 /// Generate the C++ shim source code for a given module.
 pub fn generateShim(
     allocator: std.mem.Allocator,
@@ -132,6 +147,7 @@ pub fn generateShim(
     class_name: []const u8,
     signals: []const Signal,
     trace_enabled: bool,
+    trace_format: TraceFormat,
 ) ![]const u8 {
     var buf: std.ArrayList(u8) = .empty;
     const w = buf.writer(allocator);
@@ -144,7 +160,10 @@ pub fn generateShim(
     , .{class_name});
 
     if (trace_enabled) {
-        try w.writeAll("#include <verilated_vcd_c.h>\n");
+        try w.print("#include <{s}>\n", .{switch (trace_format) {
+            .vcd => "verilated_vcd_c.h",
+            .fst => "verilated_fst_c.h",
+        }});
     }
 
     try w.print(
@@ -153,12 +172,16 @@ pub fn generateShim(
         \\
         \\// Lifecycle
         \\void* {s}_new(void) {{
-        \\    Verilated::traceEverOn(true);
-        \\    return new {s};
+        \\    auto ctx = new VerilatedContext;
+        \\    ctx->traceEverOn(true);
+        \\    return new {s}{{ctx}};
         \\}}
         \\
         \\void {s}_delete(void* model) {{
-        \\    delete static_cast<{s}*>(model);
+        \\    auto m = static_cast<{s}*>(model);
+        \\    auto ctx = m->contextp();
+        \\    delete m;
+        \\    delete ctx;
         \\}}
         \\
         \\void {s}_eval(void* model) {{
@@ -169,7 +192,28 @@ pub fn generateShim(
         \\    static_cast<{s}*>(model)->final();
         \\}}
         \\
-    , .{ module_name, class_name, module_name, class_name, module_name, class_name, module_name, class_name });
+        \\// Simulation control
+        \\bool {s}_got_finish(void* model) {{
+        \\    return static_cast<{s}*>(model)->contextp()->gotFinish();
+        \\}}
+        \\
+        \\uint64_t {s}_time(void* model) {{
+        \\    return static_cast<{s}*>(model)->contextp()->time();
+        \\}}
+        \\
+        \\void {s}_time_inc(void* model, uint64_t amount) {{
+        \\    static_cast<{s}*>(model)->contextp()->timeInc(amount);
+        \\}}
+        \\
+    , .{
+        module_name, class_name,       // new
+        module_name, class_name,       // delete
+        module_name, class_name,       // eval
+        module_name, class_name,       // final
+        module_name, class_name,       // got_finish
+        module_name, class_name,       // time
+        module_name, class_name,       // time_inc
+    });
 
     // Signal getters
     for (signals) |sig| {
@@ -214,33 +258,37 @@ pub fn generateShim(
         }
     }
 
-    // VCD tracing
+    // Waveform tracing
     if (trace_enabled) {
+        const trace_class = switch (trace_format) {
+            .vcd => "VerilatedVcdC",
+            .fst => "VerilatedFstC",
+        };
         try w.print(
             \\
-            \\// VCD tracing
+            \\// Waveform tracing ({s})
             \\void* {s}_trace_new(void) {{
-            \\    return new VerilatedVcdC;
+            \\    return new {s};
             \\}}
             \\
             \\void {s}_trace_open(void* t, const char* filename) {{
-            \\    static_cast<VerilatedVcdC*>(t)->open(filename);
+            \\    static_cast<{s}*>(t)->open(filename);
             \\}}
             \\
             \\void {s}_trace_dump(void* t, uint64_t time) {{
-            \\    static_cast<VerilatedVcdC*>(t)->dump(time);
+            \\    static_cast<{s}*>(t)->dump(time);
             \\}}
             \\
             \\void {s}_trace_close(void* t) {{
-            \\    static_cast<VerilatedVcdC*>(t)->close();
-            \\    delete static_cast<VerilatedVcdC*>(t);
+            \\    static_cast<{s}*>(t)->close();
+            \\    delete static_cast<{s}*>(t);
             \\}}
             \\
             \\void {s}_trace_register(void* model, void* t) {{
-            \\    static_cast<{s}*>(model)->trace(static_cast<VerilatedVcdC*>(t), 99);
+            \\    static_cast<{s}*>(model)->trace(static_cast<{s}*>(t), 99);
             \\}}
             \\
-        , .{ module_name, module_name, module_name, module_name, module_name, class_name });
+        , .{ trace_class, module_name, trace_class, module_name, trace_class, module_name, trace_class, module_name, trace_class, trace_class, module_name, class_name, trace_class });
     }
 
     try w.writeAll(
@@ -280,7 +328,7 @@ pub fn generateZigBindings(
     try w.writeAll("};\n\n");
 
     // Signal metadata
-    try w.writeAll("pub const SignalInfo = struct { direction: enum { input, output }, width: u32 };\n\n");
+    try w.writeAll("pub const SignalInfo = struct { direction: enum { input, output, inout, internal }, width: u32 };\n\n");
     try w.writeAll("pub const signal_info = [_]struct { signal: Signal, info: SignalInfo }{\n");
     for (signals) |sig| {
         try w.print("    .{{ .signal = .{s}, .info = .{{ .direction = .{s}, .width = {d} }} }},\n", .{
@@ -297,8 +345,11 @@ pub fn generateZigBindings(
         \\extern fn {s}_delete(*anyopaque) void;
         \\extern fn {s}_eval(*anyopaque) void;
         \\extern fn {s}_final(*anyopaque) void;
+        \\extern fn {s}_got_finish(*anyopaque) bool;
+        \\extern fn {s}_time(*anyopaque) u64;
+        \\extern fn {s}_time_inc(*anyopaque, u64) void;
         \\
-    , .{ module_name, module_name, module_name, module_name });
+    , .{ module_name, module_name, module_name, module_name, module_name, module_name, module_name });
 
     // Signal getter/setter externs
     for (signals) |sig| {
@@ -399,10 +450,10 @@ pub fn generateZigBindings(
     if (trace_enabled) {
         try w.print(
             \\        if (self.trace_handle) |trace| {{
-            \\            {s}_trace_dump(trace, self.tick_count * 10);
+            \\            {s}_trace_dump(trace, {s}_time(self.handle));
             \\        }}
             \\
-        , .{module_name});
+        , .{ module_name, module_name });
     }
 
     try w.writeAll(
@@ -416,14 +467,33 @@ pub fn generateZigBindings(
             \\
             \\    pub fn tick(self: *Model) void {{
             \\        self.set(.{s}, 1);
+            \\        {s}_time_inc(self.handle, 5);
             \\        self.eval();
             \\        self.set(.{s}, 0);
+            \\        {s}_time_inc(self.handle, 5);
             \\        self.eval();
             \\        self.tick_count += 1;
             \\    }}
             \\
-        , .{ clk, clk });
+        , .{ clk, module_name, clk, module_name });
     }
+
+    // Simulation control
+    try w.print(
+        \\
+        \\    pub fn gotFinish(self: *const Model) bool {{
+        \\        return {s}_got_finish(self.handle);
+        \\    }}
+        \\
+        \\    pub fn time(self: *const Model) u64 {{
+        \\        return {s}_time(self.handle);
+        \\    }}
+        \\
+        \\    pub fn timeInc(self: *Model, amount: u64) void {{
+        \\        {s}_time_inc(self.handle, amount);
+        \\    }}
+        \\
+    , .{ module_name, module_name, module_name });
 
     // get/set using comptime switch
     try w.writeAll(
@@ -617,7 +687,7 @@ test "generate shim" {
         .{ .name = "result", .direction = .output, .c_type = .cdata, .high_bit = 7, .low_bit = 0, .words = 0 },
     };
 
-    const shim = try generateShim(std.testing.allocator, "alu", "Valu", signals, false);
+    const shim = try generateShim(std.testing.allocator, "alu", "Valu", signals, false, .vcd);
     defer std.testing.allocator.free(shim);
 
     try std.testing.expect(std.mem.indexOf(u8, shim, "extern \"C\"") != null);
