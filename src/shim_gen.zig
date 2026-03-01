@@ -253,11 +253,14 @@ pub fn generateShim(
 }
 
 /// Generate a Zig source file that declares extern fns for the shim.
+/// `clock_name` is the name of the clock signal (e.g. "clk") — if non-null,
+/// a `tick()` method is generated that toggles it. Pass null for combinational modules.
 pub fn generateZigBindings(
     allocator: std.mem.Allocator,
     module_name: []const u8,
     signals: []const Signal,
     trace_enabled: bool,
+    clock_name: ?[]const u8,
 ) ![]const u8 {
     var buf: std.ArrayList(u8) = .empty;
     const w = buf.writer(allocator);
@@ -299,9 +302,14 @@ pub fn generateZigBindings(
 
     // Signal getter/setter externs
     for (signals) |sig| {
-        const zig_type = zigType(sig.c_type);
-        try w.print("extern fn {s}_get_{s}(*anyopaque) {s};\n", .{ module_name, sig.name, zig_type });
-        try w.print("extern fn {s}_set_{s}(*anyopaque, {s}) void;\n", .{ module_name, sig.name, zig_type });
+        if (sig.c_type == .wdata) {
+            try w.print("extern fn {s}_get_{s}(*anyopaque) [*]const u32;\n", .{ module_name, sig.name });
+            try w.print("extern fn {s}_set_{s}(*anyopaque, [*]const u32) void;\n", .{ module_name, sig.name });
+        } else {
+            const zig_type = zigType(sig.c_type);
+            try w.print("extern fn {s}_get_{s}(*anyopaque) {s};\n", .{ module_name, sig.name, zig_type });
+            try w.print("extern fn {s}_set_{s}(*anyopaque, {s}) void;\n", .{ module_name, sig.name, zig_type });
+        }
     }
 
     if (trace_enabled) {
@@ -402,18 +410,20 @@ pub fn generateZigBindings(
         \\
     );
 
-    // tick (for clocked modules)
-    try w.writeAll(
-        \\
-        \\    pub fn tick(self: *Model) void {
-        \\        self.set(.clk, 1);
-        \\        self.eval();
-        \\        self.set(.clk, 0);
-        \\        self.eval();
-        \\        self.tick_count += 1;
-        \\    }
-        \\
-    );
+    // tick (for clocked modules — only generated when a clock signal is detected)
+    if (clock_name) |clk| {
+        try w.print(
+            \\
+            \\    pub fn tick(self: *Model) void {{
+            \\        self.set(.{s}, 1);
+            \\        self.eval();
+            \\        self.set(.{s}, 0);
+            \\        self.eval();
+            \\        self.tick_count += 1;
+            \\    }}
+            \\
+        , .{ clk, clk });
+    }
 
     // get/set using comptime switch
     try w.writeAll(
@@ -423,7 +433,11 @@ pub fn generateZigBindings(
         \\
     );
     for (signals) |sig| {
-        try w.print("            .{s} => @intCast({s}_get_{s}(self.handle)),\n", .{ sig.name, module_name, sig.name });
+        if (sig.c_type == .wdata) {
+            try w.print("            .{s} => @compileError(\"use getWide() for wide signals\"),\n", .{sig.name});
+        } else {
+            try w.print("            .{s} => @intCast({s}_get_{s}(self.handle)),\n", .{ sig.name, module_name, sig.name });
+        }
     }
     try w.writeAll(
         \\        };
@@ -442,12 +456,69 @@ pub fn generateZigBindings(
         \\
     );
     for (signals) |sig| {
-        const zig_type = zigType(sig.c_type);
-        try w.print("            .{s} => {s}_set_{s}(self.handle, @intCast(@as({s}, @truncate(v)))),\n", .{ sig.name, module_name, sig.name, zig_type });
+        if (sig.c_type == .wdata) {
+            try w.print("            .{s} => @compileError(\"use setWide() for wide signals\"),\n", .{sig.name});
+        } else {
+            const zig_type = zigType(sig.c_type);
+            try w.print("            .{s} => {s}_set_{s}(self.handle, @intCast(@as({s}, @truncate(v)))),\n", .{ sig.name, module_name, sig.name, zig_type });
+        }
     }
     try w.writeAll(
         \\        }
         \\    }
+        \\
+    );
+
+    // Generate getWide/setWide if any wdata signals exist
+    var has_wdata = false;
+    for (signals) |sig| {
+        if (sig.c_type == .wdata) {
+            has_wdata = true;
+            break;
+        }
+    }
+
+    if (has_wdata) {
+        try w.writeAll(
+            \\
+            \\    pub fn getWide(self: *const Model, comptime signal: Signal) [*]const u32 {
+            \\        return switch (signal) {
+            \\
+        );
+        for (signals) |sig| {
+            if (sig.c_type == .wdata) {
+                try w.print("            .{s} => {s}_get_{s}(self.handle),\n", .{ sig.name, module_name, sig.name });
+            } else {
+                try w.print("            .{s} => @compileError(\"use get() for scalar signals\"),\n", .{sig.name});
+            }
+        }
+        try w.writeAll(
+            \\        };
+            \\    }
+            \\
+        );
+
+        try w.writeAll(
+            \\
+            \\    pub fn setWide(self: *Model, comptime signal: Signal, value: [*]const u32) void {
+            \\        switch (signal) {
+            \\
+        );
+        for (signals) |sig| {
+            if (sig.c_type == .wdata) {
+                try w.print("            .{s} => {s}_set_{s}(self.handle, value),\n", .{ sig.name, module_name, sig.name });
+            } else {
+                try w.print("            .{s} => @compileError(\"use set() for scalar signals\"),\n", .{sig.name});
+            }
+        }
+        try w.writeAll(
+            \\        }
+            \\    }
+            \\
+        );
+    }
+
+    try w.writeAll(
         \\};
         \\
     );
@@ -562,7 +633,7 @@ test "generate zig bindings" {
         .{ .name = "result", .direction = .output, .c_type = .cdata, .high_bit = 7, .low_bit = 0, .words = 0 },
     };
 
-    const zig_src = try generateZigBindings(std.testing.allocator, "alu", signals, false);
+    const zig_src = try generateZigBindings(std.testing.allocator, "alu", signals, false, null);
     defer std.testing.allocator.free(zig_src);
 
     try std.testing.expect(std.mem.indexOf(u8, zig_src, "pub const Signal = enum") != null);

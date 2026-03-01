@@ -16,6 +16,10 @@ pub const AddModelOptions = struct {
     verilator_flags: []const []const u8 = &.{},
     /// Verilator top module name (defaults to name).
     top_module: ?[]const u8 = null,
+    /// Clock signal name for tick() generation. Set to null for combinational
+    /// modules. Defaults to "clk" — if no signal with this name is found,
+    /// tick() is not generated.
+    clock: ?[]const u8 = "clk",
 };
 
 /// Add a Verilator model to the build graph. Returns a Zig module that can be
@@ -76,27 +80,39 @@ const VerilatorGenStep = struct {
             return step.fail("Failed to create gen dir '{s}': {}", .{ gen_dir, err });
         };
 
-        // 1. Run Verilator
+        // 1. Detect Verilator install location
+        const verilator_root = try getVerilatorRoot(step, alloc);
+        const verilator_include = b.fmt("{s}/include", .{verilator_root});
+
+        // 2. Run Verilator
         try runVerilator(step, alloc, obj_dir, self.opts);
 
-        // 2. Parse the generated header
+        // 3. Parse the generated header
         const header_path = b.fmt("{s}/{s}.h", .{ obj_dir, class_name });
         const header_content = std.fs.cwd().readFileAlloc(alloc, header_path, 1024 * 1024) catch |err| {
             return step.fail("Failed to read header '{s}': {}", .{ header_path, err });
         };
         const signals = try shim_gen.parseHeader(alloc, header_content);
 
-        // 3. Generate C++ shim
+        // 4. Resolve clock signal name
+        const clock_name: ?[]const u8 = if (self.opts.clock) |clk| blk: {
+            for (signals) |sig| {
+                if (sig.direction == .input and std.mem.eql(u8, sig.name, clk)) break :blk clk;
+            }
+            break :blk null; // requested clock signal not found
+        } else null;
+
+        // 5. Generate C++ shim
         const shim_content = try shim_gen.generateShim(alloc, self.opts.name, class_name, signals, self.opts.trace);
         const shim_path = b.fmt("{s}/{s}_shim.cpp", .{ gen_dir, self.opts.name });
         try std.fs.cwd().writeFile(.{ .sub_path = shim_path, .data = shim_content });
 
-        // 4. Generate Zig bindings
-        const zig_content = try shim_gen.generateZigBindings(alloc, self.opts.name, signals, self.opts.trace);
+        // 6. Generate Zig bindings
+        const zig_content = try shim_gen.generateZigBindings(alloc, self.opts.name, signals, self.opts.trace, clock_name);
         const zig_path = b.fmt("{s}/{s}.zig", .{ gen_dir, self.opts.name });
         try std.fs.cwd().writeFile(.{ .sub_path = zig_path, .data = zig_content });
 
-        // 5. Collect all C++ sources
+        // 7. Collect all C++ sources
         var cpp_sources: std.ArrayList([]const u8) = .empty;
         {
             var dir = try std.fs.cwd().openDir(obj_dir, .{ .iterate = true });
@@ -109,22 +125,22 @@ const VerilatorGenStep = struct {
             }
         }
         try cpp_sources.append(alloc, shim_path);
-        try cpp_sources.append(alloc, "/usr/share/verilator/include/verilated.cpp");
-        try cpp_sources.append(alloc, "/usr/share/verilator/include/verilated_threads.cpp");
+        try cpp_sources.append(alloc, b.fmt("{s}/verilated.cpp", .{verilator_include}));
+        try cpp_sources.append(alloc, b.fmt("{s}/verilated_threads.cpp", .{verilator_include}));
         if (self.opts.trace) {
-            try cpp_sources.append(alloc, "/usr/share/verilator/include/verilated_vcd_c.cpp");
+            try cpp_sources.append(alloc, b.fmt("{s}/verilated_vcd_c.cpp", .{verilator_include}));
         }
 
-        // 6. Compile each .cpp → .o
+        // 8. Compile each .cpp → .o
         var obj_files: std.ArrayList([]const u8) = .empty;
         for (cpp_sources.items) |src| {
             const basename = std.fs.path.stem(src);
             const obj_file = b.fmt("{s}/{s}.o", .{ gen_dir, basename });
             try obj_files.append(alloc, obj_file);
-            try compileCpp(step, alloc, src, obj_file, obj_dir);
+            try compileCpp(step, alloc, src, obj_file, obj_dir, verilator_include);
         }
 
-        // 7. Create static archive
+        // 9. Create static archive
         const archive_path = b.fmt("{s}/lib{s}_verilated.a", .{ gen_dir, self.opts.name });
         try createArchive(step, alloc, archive_path, obj_files.items);
 
@@ -155,7 +171,7 @@ const VerilatorGenStep = struct {
         }
     }
 
-    fn compileCpp(step: *std.Build.Step, alloc: std.mem.Allocator, src: []const u8, obj_file: []const u8, include_dir: []const u8) !void {
+    fn compileCpp(step: *std.Build.Step, alloc: std.mem.Allocator, src: []const u8, obj_file: []const u8, include_dir: []const u8, verilator_include: []const u8) !void {
         const zig_exe = step.owner.graph.zig_exe;
         var args: std.ArrayList([]const u8) = .empty;
         try args.appendSlice(alloc, &.{
@@ -164,8 +180,8 @@ const VerilatorGenStep = struct {
             "-std=c++20",  "-O2",
             "-fPIC",
             std.fmt.allocPrint(alloc, "-I{s}", .{include_dir}) catch @panic("OOM"),
-            "-I/usr/share/verilator/include",
-            "-I/usr/share/verilator/include/vltstd",
+            std.fmt.allocPrint(alloc, "-I{s}", .{verilator_include}) catch @panic("OOM"),
+            std.fmt.allocPrint(alloc, "-I{s}/vltstd", .{verilator_include}) catch @panic("OOM"),
             "-o",
             obj_file,
             src,
@@ -180,6 +196,19 @@ const VerilatorGenStep = struct {
             const stderr = try proc.stderr.?.readToEndAlloc(alloc, 1024 * 1024);
             return step.fail("c++ compile failed for '{s}' (exit {d}):\n{s}", .{ src, result.Exited, stderr });
         }
+    }
+
+    fn getVerilatorRoot(step: *std.Build.Step, alloc: std.mem.Allocator) ![]const u8 {
+        var proc = std.process.Child.init(&.{ "verilator", "--getenv", "VERILATOR_ROOT" }, alloc);
+        proc.stderr_behavior = .Pipe;
+        proc.stdout_behavior = .Pipe;
+        try proc.spawn();
+        const stdout = try proc.stdout.?.readToEndAlloc(alloc, 4096);
+        const result = try proc.wait();
+        if (result.Exited != 0) {
+            return step.fail("verilator --getenv VERILATOR_ROOT failed (exit {d})", .{result.Exited});
+        }
+        return std.mem.trim(u8, stdout, " \t\r\n");
     }
 
     fn createArchive(step: *std.Build.Step, alloc: std.mem.Allocator, archive_path: []const u8, obj_files: []const []const u8) !void {
